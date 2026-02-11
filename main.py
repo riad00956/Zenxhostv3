@@ -47,18 +47,21 @@ class Config:
     MAINTENANCE = False
     ADMIN_USERNAME = 'zerox6t9'
     BOT_USERNAME = 'zen_xbot'
-    MAX_BOTS_PER_USER = 5
-    MAX_CONCURRENT_DEPLOYMENTS = 4
+    MAX_BOTS_PER_USER = 10
+    MAX_CONCURRENT_DEPLOYMENTS = 5
     AUTO_RESTART_BOTS = True
     BACKUP_INTERVAL = 3600
     BOT_TIMEOUT = 300
     MAX_LOG_SIZE = 10000
+    CREDITS_PER_BOT_PURCHASE = 10
+    TEMPLATE_CATEGORIES = ['Echo', 'Admin', 'Group Manager', 'Channel Manager', 'Game', 'Utility', 'Entertainment']
     
-    # Updated to 300 capacity nodes
+    # Premium hosting nodes
     HOSTING_NODES = [
-        {"name": "Node-1", "status": "active", "capacity": 300, "region": "Asia"},
-        {"name": "Node-2", "status": "active", "capacity": 300, "region": "Asia"},
-        {"name": "Node-3", "status": "active", "capacity": 300, "region": "Europe"}
+        {"name": "Asia-1", "status": "active", "capacity": 500, "region": "Asia", "load": 0},
+        {"name": "Europe-1", "status": "active", "capacity": 500, "region": "Europe", "load": 0},
+        {"name": "USA-1", "status": "active", "capacity": 500, "region": "USA", "load": 0},
+        {"name": "Premium-1", "status": "active", "capacity": 200, "region": "Global", "load": 0}
     ]
 
 # Check if token is provided
@@ -85,12 +88,13 @@ project_path = Path(Config.PROJECT_DIR)
 project_path.mkdir(exist_ok=True)
 
 # Thread pool for concurrent operations
-executor = ThreadPoolExecutor(max_workers=5)
+executor = ThreadPoolExecutor(max_workers=10)
 
 # User session management
 user_sessions = {}
 user_message_history = {}
 bot_monitors = {}
+bot_commands = {}
 
 # Database helper functions
 def get_db():
@@ -122,7 +126,7 @@ def execute_db(query, params=(), fetchone=False, fetchall=False, commit=False):
             conn.close()
             return None
 
-# Initialize database
+# Initialize database with new tables
 def init_db():
     """Initialize database with recovery support"""
     try:
@@ -134,7 +138,8 @@ def init_db():
         c.execute('''CREATE TABLE IF NOT EXISTS users 
                     (id INTEGER PRIMARY KEY, username TEXT, expiry TEXT, file_limit INTEGER, 
                      is_prime INTEGER, join_date TEXT, last_renewal TEXT, total_bots_deployed INTEGER DEFAULT 0,
-                     total_deployments INTEGER DEFAULT 0, last_active TEXT, bot_username TEXT)''')
+                     total_deployments INTEGER DEFAULT 0, last_active TEXT, bot_username TEXT,
+                     credits INTEGER DEFAULT 0, banned INTEGER DEFAULT 0)''')
         
         c.execute('''CREATE TABLE IF NOT EXISTS keys 
                     (key TEXT PRIMARY KEY, duration_days INTEGER, file_limit INTEGER, created_date TEXT, 
@@ -146,7 +151,8 @@ def init_db():
                      cpu_usage REAL, ram_usage REAL, last_active TEXT, node_id INTEGER,
                      logs TEXT, restart_count INTEGER DEFAULT 0, auto_restart INTEGER DEFAULT 1,
                      created_at TEXT, updated_at TEXT, bot_username TEXT, is_banned INTEGER DEFAULT 0,
-                     token TEXT, metadata TEXT)''')
+                     token TEXT, metadata TEXT, category TEXT, template_id INTEGER, for_sale INTEGER DEFAULT 0,
+                     price_credits INTEGER DEFAULT 0, views INTEGER DEFAULT 0, purchases INTEGER DEFAULT 0)''')
         
         c.execute('''CREATE TABLE IF NOT EXISTS nodes
                     (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, status TEXT, 
@@ -169,6 +175,27 @@ def init_db():
                     (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER, backup_name TEXT,
                      backup_path TEXT, created_at TEXT, size_kb REAL)''')
         
+        # New tables for marketplace and templates
+        c.execute('''CREATE TABLE IF NOT EXISTS bot_templates
+                    (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, description TEXT,
+                     category TEXT, code TEXT, creator_id INTEGER, price_credits INTEGER DEFAULT 0,
+                     downloads INTEGER DEFAULT 0, rating REAL DEFAULT 0.0, created_at TEXT,
+                     updated_at TEXT, is_featured INTEGER DEFAULT 0, tags TEXT)''')
+        
+        c.execute('''CREATE TABLE IF NOT EXISTS marketplace_sales
+                    (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER, seller_id INTEGER,
+                     buyer_id INTEGER, price_credits INTEGER, sold_at TEXT, rating INTEGER,
+                     review TEXT)''')
+        
+        c.execute('''CREATE TABLE IF NOT EXISTS user_orders
+                    (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, item_type TEXT,
+                     item_id INTEGER, price_credits INTEGER, status TEXT, created_at TEXT,
+                     completed_at TEXT)''')
+        
+        c.execute('''CREATE TABLE IF NOT EXISTS bot_commands
+                    (id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id INTEGER, command TEXT,
+                     description TEXT, is_active INTEGER DEFAULT 1)''')
+        
         # Check if admin exists
         c.execute("SELECT * FROM users WHERE id=?", (Config.ADMIN_ID,))
         admin_exists = c.fetchone()
@@ -176,8 +203,8 @@ def init_db():
         if not admin_exists:
             join_date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
             expiry_date = (datetime.now() + timedelta(days=3650)).strftime('%Y-%m-%d %H:%M:%S')
-            c.execute("INSERT INTO users (id, username, expiry, file_limit, is_prime, join_date, last_renewal, last_active, bot_username) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", 
-                     (Config.ADMIN_ID, 'admin', expiry_date, 100, 1, join_date, join_date, join_date, Config.ADMIN_USERNAME))
+            c.execute("INSERT INTO users (id, username, expiry, file_limit, is_prime, join_date, last_renewal, last_active, bot_username, credits) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", 
+                     (Config.ADMIN_ID, 'admin', expiry_date, 100, 1, join_date, join_date, join_date, Config.ADMIN_USERNAME, 10000))
         
         # Check if nodes exist
         c.execute("SELECT COUNT(*) FROM nodes")
@@ -189,6 +216,26 @@ def init_db():
                 c.execute("INSERT INTO nodes (name, status, capacity, last_check, region) VALUES (?, ?, ?, ?, ?)",
                          (node['name'], node['status'], node['capacity'], join_date, node.get('region', 'Global')))
         
+        # Insert default templates
+        c.execute("SELECT COUNT(*) FROM bot_templates")
+        template_count = c.fetchone()[0]
+        
+        if template_count == 0:
+            default_templates = [
+                ('Echo Bot', 'Simple echo bot that repeats messages', 'Echo', 
+                 '''import telebot\n\nbot = telebot.TeleBot("YOUR_TOKEN_HERE")\n\n@bot.message_handler(func=lambda message: True)\ndef echo_all(message):\n    bot.reply_to(message, message.text)\n\nbot.polling()''', 
+                 Config.ADMIN_ID, 0, datetime.now().strftime('%Y-%m-%d %H:%M:%S')),
+                ('Group Manager', 'Basic group management bot', 'Group Manager',
+                 '''import telebot\nfrom telebot import types\n\nbot = telebot.TeleBot("YOUR_TOKEN_HERE")\n\n# Add your group management code here\n@bot.message_handler(commands=["start"])\ndef start(message):\n    bot.reply_to(message, "Group Manager Bot Started!")\n\nbot.polling()''',
+                 Config.ADMIN_ID, 5, datetime.now().strftime('%Y-%m-%d %H:%M:%S')),
+                ('Admin Bot', 'Admin panel bot for group management', 'Admin',
+                 '''import telebot\nfrom telebot import types\n\nbot = telebot.TeleBot("YOUR_TOKEN_HERE")\n\nadmins = []\n\n@bot.message_handler(commands=["admin"])\ndef admin_panel(message):\n    if message.from_user.id in admins:\n        markup = types.InlineKeyboardMarkup()\n        markup.add(types.InlineKeyboardButton("Ban User", callback_data="ban"))\n        bot.send_message(message.chat.id, "Admin Panel", reply_markup=markup)\n\nbot.polling()''',
+                 Config.ADMIN_ID, 10, datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            ]
+            
+            for template in default_templates:
+                c.execute("INSERT INTO bot_templates (name, description, category, code, creator_id, price_credits, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)", template)
+        
         conn.commit()
         conn.close()
         logger.info("Database initialized successfully")
@@ -199,14 +246,38 @@ def init_db():
 def get_user(user_id):
     return execute_db("SELECT * FROM users WHERE id=?", (user_id,), fetchone=True)
 
+def update_user_credits(user_id, amount):
+    """Update user credits"""
+    user = get_user(user_id)
+    if user:
+        new_credits = max(0, (user['credits'] or 0) + amount)
+        execute_db("UPDATE users SET credits=? WHERE id=?", (new_credits, user_id), commit=True)
+        return new_credits
+    return 0
+
 def get_user_bots(user_id):
     bots = execute_db("""
         SELECT id, bot_name, filename, pid, start_time, status, node_id, 
-               restart_count, auto_restart, created_at, bot_username, is_banned 
+               restart_count, auto_restart, created_at, bot_username, is_banned,
+               for_sale, price_credits, category
         FROM deployments 
         WHERE user_id=? 
         ORDER BY status DESC, id DESC
     """, (user_id,), fetchall=True)
+    return bots or []
+
+def get_bots_for_sale(limit=20):
+    """Get bots available for purchase"""
+    bots = execute_db("""
+        SELECT d.id, d.bot_name, d.filename, d.price_credits, d.category,
+               d.views, d.purchases, u.username as seller_username,
+               d.created_at, d.description
+        FROM deployments d
+        JOIN users u ON d.user_id = u.id
+        WHERE d.for_sale = 1 AND d.is_banned = 0
+        ORDER BY d.created_at DESC
+        LIMIT ?
+    """, (limit,), fetchall=True)
     return bots or []
 
 def check_prime_expiry(user_id):
@@ -251,14 +322,6 @@ def clear_user_session(user_id):
     """Clear user session"""
     if user_id in user_sessions:
         del user_sessions[user_id]
-
-def update_message_history(user_id, message_id):
-    """Update user's message history"""
-    if user_id not in user_message_history:
-        user_message_history[user_id] = []
-    user_message_history[user_id].append(message_id)
-    if len(user_message_history[user_id]) > 5:
-        user_message_history[user_id] = user_message_history[user_id][-5:]
 
 def create_progress_bar(percentage, length=10):
     """Create a graphical progress bar"""
@@ -329,7 +392,11 @@ def get_main_keyboard(user_id):
             "⚙️ Settings",
             "👑 Prime Info",
             "🔔 Notifications",
-            "📈 Statistics"
+            "📈 Statistics",
+            "🛒 Marketplace",
+            "📁 Templates",
+            "💳 Buy Credits",
+            "🔧 Bot Control"
         ]
     else:
         buttons = [
@@ -337,7 +404,9 @@ def get_main_keyboard(user_id):
             "👑 Prime Info",
             "📞 Contact Admin",
             "ℹ️ Help",
-            "📊 Free Dashboard"
+            "📊 Free Dashboard",
+            "🛒 Marketplace",
+            "📁 Templates"
         ]
     
     for i in range(0, len(buttons), 2):
@@ -364,7 +433,10 @@ def get_admin_keyboard():
         "🔧 Server Logs",
         "📊 System Info",
         "🔔 Broadcast",
-        "🔄 Cleanup"
+        "🔄 Cleanup",
+        "📊 Credits Manage",
+        "🛒 Market Manage",
+        "📁 Template Manage"
     ]
     
     for i in range(0, len(buttons), 2):
@@ -384,18 +456,31 @@ def get_bot_actions_keyboard(bot_id, is_admin=False):
             types.InlineKeyboardButton("📥 Export", callback_data=f"export_{bot_id}"),
             types.InlineKeyboardButton("🗑️ Delete", callback_data=f"delete_{bot_id}"),
             types.InlineKeyboardButton("📜 Logs", callback_data=f"logs_{bot_id}"),
-            types.InlineKeyboardButton("👤 Visit Bot", callback_data=f"visit_{bot_id}")
+            types.InlineKeyboardButton("👤 Visit", callback_data=f"visit_{bot_id}")
         )
     else:
         markup.add(
             types.InlineKeyboardButton("🛑 Stop", callback_data=f"stop_{bot_id}"),
             types.InlineKeyboardButton("🔄 Restart", callback_data=f"restart_{bot_id}"),
             types.InlineKeyboardButton("📥 Export", callback_data=f"export_{bot_id}"),
-            types.InlineKeyboardButton("🗑️ Delete", callback_data=f"delete_{bot_id}"),
+            types.InlineKeyboardButton("💲 Sell", callback_data=f"sell_{bot_id}"),
             types.InlineKeyboardButton("📜 Logs", callback_data=f"logs_{bot_id}"),
-            types.InlineKeyboardButton("🔁 Auto-Restart", callback_data=f"autorestart_{bot_id}")
+            types.InlineKeyboardButton("🔁 Auto-Restart", callback_data=f"autorestart_{bot_id}"),
+            types.InlineKeyboardButton("📝 Commands", callback_data=f"commands_{bot_id}"),
+            types.InlineKeyboardButton("⚡ Stats", callback_data=f"stats_{bot_id}")
         )
-    markup.add(types.InlineKeyboardButton("🔙 Back to Bots", callback_data="my_bots"))
+    markup.add(types.InlineKeyboardButton("🔙 Back", callback_data="my_bots"))
+    return markup
+
+def get_marketplace_keyboard():
+    """Get marketplace keyboard"""
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("🛒 Browse Bots", callback_data="browse_bots"),
+        types.InlineKeyboardButton("💰 My Sales", callback_data="my_sales"),
+        types.InlineKeyboardButton("📈 Top Sellers", callback_data="top_sellers"),
+        types.InlineKeyboardButton("💎 Featured", callback_data="featured_bots")
+    )
     return markup
 
 # ==================== TELEGRAM BOT HANDLERS ====================
@@ -413,34 +498,42 @@ def handle_commands(message):
     user = get_user(uid)
     if not user:
         join_date = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        execute_db("INSERT OR IGNORE INTO users (id, username, expiry, file_limit, is_prime, join_date, last_renewal, last_active, bot_username) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", 
-                  (uid, username, None, 1, 0, join_date, None, join_date, username), commit=True)
+        execute_db("INSERT OR IGNORE INTO users (id, username, expiry, file_limit, is_prime, join_date, last_renewal, last_active, bot_username, credits) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", 
+                  (uid, username, None, 1, 0, join_date, None, join_date, username, 10), commit=True)
         user = get_user(uid)
     
     clear_user_session(uid)
     
     prime_status = check_prime_expiry(uid)
     if prime_status['expired']:
-        status = "EXPIRED ⚠️"
+        status = "FREE 🆓"
         expiry_msg = prime_status.get('message', 'Not Activated')
     else:
         status = "PRIME 👑"
         expiry_msg = f"{prime_status['days_left']} days left"
     
     text = f"""
-🤖 **ZEN X HOST BOT v3.3.2**
-*Auto-Recovery System Enabled*
+🤖 **ZEN X HOST BOT v4.0**
+*Ultimate Bot Hosting Platform*
 ━━━━━━━━━━━━━━━━━━━━
 👤 **User:** @{username}
 🆔 **ID:** `{uid}`
 💎 **Status:** {status}
+💰 **Credits:** {user['credits'] if user and user['credits'] else 0}
 ━━━━━━━━━━━━━━━━━━━━
 📊 **Account Details:**
 • Expiry: {expiry_msg}
 • File Limit: `{user['file_limit'] if user else 1}` files
 • Total Bots: {user['total_bots_deployed'] or 0 if user else 0}
 ━━━━━━━━━━━━━━━━━━━━
-💡 *Use keyboard buttons below:*
+💡 *Use keyboard buttons or type commands:*
+/start - Main menu
+/mybots - My bots list
+/deploy <bot_id> - Deploy bot
+/stop <bot_id> - Stop bot
+/restart <bot_id> - Restart bot
+/logs <bot_id> - View logs
+━━━━━━━━━━━━━━━━━━━━
 """
     
     bot.send_message(message.chat.id, text, reply_markup=get_main_keyboard(uid))
@@ -450,9 +543,9 @@ def handle_admin(message):
     uid = message.from_user.id
     if uid == Config.ADMIN_ID:
         text = """
-👑 **ADMIN CONTROL PANEL v3.3.2**
+👑 **ADMIN CONTROL PANEL v4.0**
 ━━━━━━━━━━━━━━━━━━━━
-*Auto-Recovery System: ACTIVE*
+*Ultimate Management System*
 ━━━━━━━━━━━━━━━━━━━━
 Welcome to the admin dashboard.
 Select an option from the keyboard below:
@@ -462,11 +555,58 @@ Select an option from the keyboard below:
     else:
         bot.reply_to(message, "⛔ **Access Denied!**")
 
+@bot.message_handler(commands=['mybots'])
+def handle_mybots_command(message):
+    handle_my_bots(message)
+
+@bot.message_handler(commands=['deploy'])
+def handle_deploy_command(message):
+    uid = message.from_user.id
+    try:
+        bot_id = int(message.text.split()[1])
+        handle_deploy_bot_by_id(message, bot_id)
+    except (IndexError, ValueError):
+        bot.reply_to(message, "Usage: /deploy <bot_id>\nExample: /deploy 5")
+
+@bot.message_handler(commands=['stop'])
+def handle_stop_command(message):
+    uid = message.from_user.id
+    try:
+        bot_id = int(message.text.split()[1])
+        handle_stop_bot_by_id(message, bot_id)
+    except (IndexError, ValueError):
+        bot.reply_to(message, "Usage: /stop <bot_id>\nExample: /stop 5")
+
+@bot.message_handler(commands=['restart'])
+def handle_restart_command(message):
+    uid = message.from_user.id
+    try:
+        bot_id = int(message.text.split()[1])
+        handle_restart_bot_by_id(message, bot_id)
+    except (IndexError, ValueError):
+        bot.reply_to(message, "Usage: /restart <bot_id>\nExample: /restart 5")
+
+@bot.message_handler(commands=['logs'])
+def handle_logs_command(message):
+    uid = message.from_user.id
+    try:
+        bot_id = int(message.text.split()[1])
+        handle_logs_by_id(message, bot_id)
+    except (IndexError, ValueError):
+        bot.reply_to(message, "Usage: /logs <bot_id>\nExample: /logs 5")
+
 @bot.message_handler(func=lambda message: True)
 def handle_text_messages(message):
     uid = message.from_user.id
     text = message.text
     
+    # Check if user is in command mode
+    session = get_user_session(uid)
+    if session.get('state', '').startswith('command_'):
+        handle_bot_command_input(message)
+        return
+    
+    # Main menu buttons
     if text == "📤 Upload Bot":
         handle_upload_request(message)
     elif text == "🤖 My Bots":
@@ -489,16 +629,29 @@ def handle_text_messages(message):
         handle_notifications(message)
     elif text == "📈 Statistics":
         handle_user_statistics(message)
+    elif text == "🛒 Marketplace":
+        handle_marketplace(message)
+    elif text == "📁 Templates":
+        handle_templates(message)
+    elif text == "💳 Buy Credits":
+        handle_buy_credits(message)
+    elif text == "🔧 Bot Control":
+        handle_bot_control_menu(message)
     elif text == "👑 Admin Panel":
         handle_admin_panel(message)
     elif text == "🏠 Main Menu":
         handle_commands(message)
     elif uid == Config.ADMIN_ID and text in ["🎫 Generate Key", "👥 All Users", "🤖 All Bots", "📈 Statistics", 
                   "🗄️ View Database", "💾 Backup DB", "⚙️ Maintenance", "🌐 Nodes Status", 
-                  "🔧 Server Logs", "📊 System Info", "🔔 Broadcast", "🔄 Cleanup"]:
+                  "🔧 Server Logs", "📊 System Info", "🔔 Broadcast", "🔄 Cleanup",
+                  "📊 Credits Manage", "🛒 Market Manage", "📁 Template Manage"]:
         handle_admin_buttons(message, text)
     else:
-        bot.reply_to(message, "❓ Unknown command. Use the keyboard buttons or /help")
+        # Check if it's a bot control command
+        if text.lower().startswith(('start ', 'stop ', 'restart ', 'logs ', 'status ')):
+            handle_bot_control_command(message)
+        else:
+            bot.reply_to(message, "❓ Unknown command. Use the keyboard buttons or /help")
 
 def handle_upload_request(message):
     uid = message.from_user.id
@@ -535,11 +688,14 @@ def handle_my_bots(message):
     
     if not bots:
         markup = types.InlineKeyboardMarkup()
-        markup.add(types.InlineKeyboardButton("📤 Upload Bot", callback_data="upload"))
+        markup.add(
+            types.InlineKeyboardButton("📤 Upload Bot", callback_data="upload"),
+            types.InlineKeyboardButton("📁 Use Template", callback_data="use_template")
+        )
         bot.reply_to(message, """
 🤖 **MY BOTS**
 ━━━━━━━━━━━━━━━━━━━━
-No bots found. Upload your first bot!
+No bots found. Upload your first bot or use a template!
 ━━━━━━━━━━━━━━━━━━━━
 """, reply_markup=markup)
         return
@@ -557,13 +713,18 @@ No bots found. Upload your first bot!
     markup = types.InlineKeyboardMarkup(row_width=1)
     for bot_info in bots:
         status_icon = "🟢" if bot_info['status'] == "Running" else "🔴"
+        sale_icon = "💰" if bot_info['for_sale'] == 1 else ""
         created_date = bot_info['created_at'].split()[0] if bot_info['created_at'] else "N/A"
         markup.add(types.InlineKeyboardButton(
-            f"{status_icon} {bot_info['bot_name']} ({created_date})", 
+            f"{status_icon}{sale_icon} {bot_info['bot_name']} ({created_date})", 
             callback_data=f"bot_{bot_info['id']}"
         ))
     
-    markup.add(types.InlineKeyboardButton("📤 Upload New Bot", callback_data="upload"))
+    markup.add(
+        types.InlineKeyboardButton("📤 Upload New Bot", callback_data="upload"),
+        types.InlineKeyboardButton("📁 Use Template", callback_data="use_template"),
+        types.InlineKeyboardButton("🔄 Refresh", callback_data="my_bots")
+    )
     bot.reply_to(message, text, reply_markup=markup)
 
 def handle_deploy_new(message):
@@ -611,22 +772,31 @@ def handle_dashboard(message):
     
     prime_status = check_prime_expiry(uid)
     
+    # Get total credits earned from sales
+    sales = execute_db("SELECT SUM(price_credits) as total FROM marketplace_sales WHERE seller_id=?", (uid,), fetchone=True)
+    total_sales = sales['total'] if sales and sales['total'] else 0
+    
     text = f"""
-📊 **USER DASHBOARD v3.3.2**
+📊 **USER DASHBOARD v4.0**
 ━━━━━━━━━━━━━━━━━━━━
-*Auto-Recovery System: ACTIVE*
+*Ultimate Bot Hosting Platform*
 ━━━━━━━━━━━━━━━━━━━━
 👤 **Account Info:**
-• Status: {'PRIME 👑' if not prime_status['expired'] else 'EXPIRED ⚠️'}
+• Status: {'PRIME 👑' if not prime_status['expired'] else 'FREE 🆓'}
+• Credits: {user['credits'] or 0}
 • File Limit: {user['file_limit']} files
 • Total Bots: {total_bots}/{Config.MAX_BOTS_PER_USER}
 • Running: {running_bots}
 ━━━━━━━━━━━━━━━━━━━━
+💰 **Earnings:**
+• Total Sales: {total_sales} credits
+• Available Credits: {user['credits'] or 0}
+━━━━━━━━━━━━━━━━━━━━
 🌐 **Hosting Platform:**
-• Platform: ZEN X HOSTING v3.3.2
-• Type: Web Service with Auto-Recovery
+• Platform: ZEN X HOSTING v4.0
+• Type: Ultimate Web Service
 • Max Concurrent: {Config.MAX_CONCURRENT_DEPLOYMENTS}
-• Region: Asia → Bangladesh 🇧🇩
+• Auto-Recovery: Enabled ✅
 ━━━━━━━━━━━━━━━━━━━━
 """
     
@@ -643,28 +813,35 @@ def handle_settings(message):
     prime_status = check_prime_expiry(uid)
     
     text = f"""
-⚙️ **SETTINGS v3.3.2**
+⚙️ **SETTINGS v4.0**
 ━━━━━━━━━━━━━━━━━━━━
 👤 **Account Settings:**
 • User ID: `{uid}`
-• Status: {'PRIME 👑' if not prime_status['expired'] else 'EXPIRED ⚠️'}
+• Status: {'PRIME 👑' if not prime_status['expired'] else 'FREE 🆓'}
 • File Limit: {user['file_limit']} files
 • Join Date: {user['join_date']}
 ━━━━━━━━━━━━━━━━━━━━
 🔧 **Bot Settings:**
 • Auto-restart: Enabled
 • Auto-recovery: Enabled
-• Language: English
+• Command Control: Enabled
+• Marketplace: Enabled
 ━━━━━━━━━━━━━━━━━━━━
 """
     
-    bot.reply_to(message, text)
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton("🔧 Command Settings", callback_data="command_settings"),
+        types.InlineKeyboardButton("🔔 Notification Settings", callback_data="notify_settings")
+    )
+    
+    bot.reply_to(message, text, reply_markup=markup)
 
 def handle_premium_info(message):
     text = f"""
-👑 **PRIME FEATURES v3.3.2**
+👑 **PRIME FEATURES v4.0**
 ━━━━━━━━━━━━━━━━━━━━
-✅ **300-Capacity Node Hosting**
+✅ **500-Capacity Node Hosting**
 ✅ **Auto-Recovery System**
 ✅ **Database Backup System**
 ✅ **Priority Support**
@@ -680,6 +857,10 @@ def handle_premium_info(message):
 ✅ **Notifications System**
 ✅ **Detailed Statistics**
 ✅ **Multi-Region Hosting**
+✅ **Marketplace Access**
+✅ **Template Library**
+✅ **Credit System**
+✅ **Bot Commands Control**
 ━━━━━━━━━━━━━━━━━━━━
 💎 **Get Prime Today!**
 Contact: @{Config.ADMIN_USERNAME}
@@ -693,8 +874,10 @@ Contact: @{Config.ADMIN_USERNAME}
 """
     
     markup = types.InlineKeyboardMarkup()
-    markup.add(types.InlineKeyboardButton("🔑 Activate/Renew", callback_data="activate_prime"))
-    markup.add(types.InlineKeyboardButton("💎 Contact Admin", url=f"https://t.me/{Config.ADMIN_USERNAME}"))
+    markup.add(
+        types.InlineKeyboardButton("🔑 Activate/Renew", callback_data="activate_prime"),
+        types.InlineKeyboardButton("💎 Contact Admin", url=f"https://t.me/{Config.ADMIN_USERNAME}")
+    )
     
     bot.reply_to(message, text, reply_markup=markup)
 
@@ -739,25 +922,35 @@ For support, issues, or premium purchase:
 
 def handle_help(message):
     text = """
-ℹ️ **HELP GUIDE v3.3.2**
+ℹ️ **HELP GUIDE v4.0**
 ━━━━━━━━━━━━━━━━━━━━
-*Auto-Recovery System Features:*
+*Ultimate Bot Hosting Features:*
 • Server restart automatically recovers bots
 • Bot auto-restart on crash
 • Persistent storage across restarts
+• Marketplace for buying/selling bots
+• Template library for quick start
 ━━━━━━━━━━━━━━━━━━━━
 **How to use:**
 1. First activate Prime with key
-2. Upload your bot file (.py)
+2. Upload your bot file (.py) or use template
 3. Deploy the bot
 4. Enable auto-restart for recovery
 5. Manage your bots from "My Bots"
 ━━━━━━━━━━━━━━━━━━━━
-**Commands:**
+**Text Commands:**
+• `start 5` - Start bot with ID 5
+• `stop 5` - Stop bot with ID 5
+• `restart 5` - Restart bot with ID 5
+• `logs 5` - View logs for bot ID 5
+• `status 5` - Check status of bot ID 5
+━━━━━━━━━━━━━━━━━━━━
+**Menu Commands:**
 • /start - Main menu
 • /menu - Show menu
 • /admin - Admin panel (admin only)
 • /help - This guide
+• /mybots - List your bots
 ━━━━━━━━━━━━━━━━━━━━
 """
     bot.reply_to(message, text)
@@ -816,6 +1009,11 @@ def handle_user_statistics(message):
     today_deployments = execute_db("SELECT COUNT(*) FROM deployments WHERE user_id=? AND DATE(created_at)=?", (uid, today), fetchone=True)
     today_deployments = today_deployments[0] if today_deployments else 0
     
+    # Get sales statistics
+    sales = execute_db("SELECT COUNT(*) as count, SUM(price_credits) as total FROM marketplace_sales WHERE seller_id=?", (uid,), fetchone=True)
+    sales_count = sales['count'] if sales else 0
+    sales_total = sales['total'] if sales and sales['total'] else 0
+    
     text = f"""
 📈 **USER STATISTICS**
 ━━━━━━━━━━━━━━━━━━━━
@@ -826,17 +1024,347 @@ def handle_user_statistics(message):
 • Running Bots: {running_bots}
 • Today Deployments: {today_deployments}
 ━━━━━━━━━━━━━━━━━━━━
+💰 **Marketplace Stats:**
+• Total Sales: {sales_count}
+• Credits Earned: {sales_total}
+━━━━━━━━━━━━━━━━━━━━
 """
     
     bot.reply_to(message, text)
+
+def handle_marketplace(message):
+    uid = message.from_user.id
+    user = get_user(uid)
+    
+    if not user:
+        bot.reply_to(message, "❌ User not found")
+        return
+    
+    text = f"""
+🛒 **MARKETPLACE**
+━━━━━━━━━━━━━━━━━━━━
+*Buy and Sell Bots*
+━━━━━━━━━━━━━━━━━━━━
+💰 **Your Credits:** {user['credits'] or 0}
+━━━━━━━━━━━━━━━━━━━━
+**Features:**
+• Browse available bots
+• Sell your bots for credits
+• Buy bots from other users
+• Earn credits from sales
+━━━━━━━━━━━━━━━━━━━━
+"""
+    
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("🛒 Browse Bots", callback_data="browse_bots"),
+        types.InlineKeyboardButton("💰 Sell Bot", callback_data="sell_bot_menu"),
+        types.InlineKeyboardButton("📈 My Sales", callback_data="my_sales"),
+        types.InlineKeyboardButton("💳 Buy Credits", callback_data="buy_credits"),
+        types.InlineKeyboardButton("🏆 Top Sellers", callback_data="top_sellers"),
+        types.InlineKeyboardButton("⭐ Featured", callback_data="featured_bots")
+    )
+    
+    bot.reply_to(message, text, reply_markup=markup)
+
+def handle_templates(message):
+    uid = message.from_user.id
+    
+    templates = execute_db("SELECT * FROM bot_templates ORDER BY is_featured DESC, downloads DESC LIMIT 20", fetchall=True) or []
+    
+    if not templates:
+        text = """
+📁 **BOT TEMPLATES**
+━━━━━━━━━━━━━━━━━━━━
+No templates available yet.
+━━━━━━━━━━━━━━━━━━━━
+"""
+        bot.reply_to(message, text)
+        return
+    
+    text = """
+📁 **BOT TEMPLATES**
+━━━━━━━━━━━━━━━━━━━━
+*Quick Start Templates*
+━━━━━━━━━━━━━━━━━━━━
+"""
+    
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    
+    for template in templates[:10]:
+        featured = "⭐ " if template['is_featured'] == 1 else ""
+        price = f"💰 {template['price_credits']} credits" if template['price_credits'] > 0 else "FREE 🆓"
+        markup.add(types.InlineKeyboardButton(
+            f"{featured}{template['name']} ({price})",
+            callback_data=f"view_template_{template['id']}"
+        ))
+    
+    markup.add(
+        types.InlineKeyboardButton("🔍 Search Templates", callback_data="search_templates"),
+        types.InlineKeyboardButton("📊 Categories", callback_data="template_categories")
+    )
+    
+    bot.reply_to(message, text, reply_markup=markup)
+
+def handle_buy_credits(message):
+    uid = message.from_user.id
+    user = get_user(uid)
+    
+    text = f"""
+💳 **BUY CREDITS**
+━━━━━━━━━━━━━━━━━━━━
+*Current Balance:* {user['credits'] or 0} credits
+━━━━━━━━━━━━━━━━━━━━
+**Credit Packages:**
+• 100 credits - ৳10
+• 500 credits - ৳40
+• 1000 credits - ৳75
+• 5000 credits - ৳350
+━━━━━━━━━━━━━━━━━━━━
+**To purchase credits:**
+1. Send payment to Admin: @{Config.ADMIN_USERNAME}
+2. Send transaction proof here
+3. Credits will be added instantly
+━━━━━━━━━━━━━━━━━━━━
+"""
+    
+    markup = types.InlineKeyboardMarkup()
+    markup.add(
+        types.InlineKeyboardButton("💸 Send Payment Proof", callback_data="send_payment_proof"),
+        types.InlineKeyboardButton("📞 Contact Admin", url=f"https://t.me/{Config.ADMIN_USERNAME}")
+    )
+    
+    bot.reply_to(message, text, reply_markup=markup)
+
+def handle_bot_control_menu(message):
+    uid = message.from_user.id
+    
+    text = """
+🔧 **BOT CONTROL**
+━━━━━━━━━━━━━━━━━━━━
+*Text Command Interface*
+━━━━━━━━━━━━━━━━━━━━
+**Available Commands:**
+• `start <bot_id>` - Start a bot
+• `stop <bot_id>` - Stop a bot
+• `restart <bot_id>` - Restart a bot
+• `logs <bot_id>` - View bot logs
+• `status <bot_id>` - Check bot status
+• `cmd <bot_id> <command>` - Send command to bot
+━━━━━━━━━━━━━━━━━━━━
+**Examples:**
+`start 5` - Start bot with ID 5
+`stop 3` - Stop bot with ID 3
+`logs 7` - View logs for bot ID 7
+━━━━━━━━━━━━━━━━━━━━
+Type your command below:
+"""
+    
+    set_user_session(uid, {'state': 'bot_control_mode'})
+    bot.reply_to(message, text)
+
+def handle_bot_control_command(message):
+    uid = message.from_user.id
+    text = message.text.lower()
+    
+    try:
+        if text.startswith('start '):
+            bot_id = int(text.split()[1])
+            handle_deploy_bot_by_id(message, bot_id)
+        elif text.startswith('stop '):
+            bot_id = int(text.split()[1])
+            handle_stop_bot_by_id(message, bot_id)
+        elif text.startswith('restart '):
+            bot_id = int(text.split()[1])
+            handle_restart_bot_by_id(message, bot_id)
+        elif text.startswith('logs '):
+            bot_id = int(text.split()[1])
+            handle_logs_by_id(message, bot_id)
+        elif text.startswith('status '):
+            bot_id = int(text.split()[1])
+            handle_status_by_id(message, bot_id)
+        elif text.startswith('cmd '):
+            parts = text.split()
+            if len(parts) >= 3:
+                bot_id = int(parts[1])
+                command = ' '.join(parts[2:])
+                handle_bot_command(message, bot_id, command)
+            else:
+                bot.reply_to(message, "Usage: `cmd <bot_id> <command>`")
+        else:
+            bot.reply_to(message, "Invalid command. Type `help` for command list.")
+    except (IndexError, ValueError):
+        bot.reply_to(message, "Invalid format. Example: `start 5`")
+
+def handle_deploy_bot_by_id(message, bot_id):
+    uid = message.from_user.id
+    
+    bot_info = execute_db("SELECT * FROM deployments WHERE id=? AND user_id=?", (bot_id, uid), fetchone=True)
+    if not bot_info:
+        bot.reply_to(message, "❌ Bot not found or you don't own it!")
+        return
+    
+    # Create a fake callback to use existing deployment function
+    class FakeCallback:
+        def __init__(self, message, bot_id):
+            self.message = message
+            self.data = f"select_{bot_id}"
+            self.from_user = message.from_user
+            self.id = "text_command"
+    
+    fake_call = FakeCallback(message, bot_id)
+    start_deployment(fake_call, bot_id)
+
+def handle_stop_bot_by_id(message, bot_id):
+    uid = message.from_user.id
+    
+    bot_info = execute_db("SELECT * FROM deployments WHERE id=? AND user_id=?", (bot_id, uid), fetchone=True)
+    if not bot_info:
+        bot.reply_to(message, "❌ Bot not found or you don't own it!")
+        return
+    
+    class FakeCallback:
+        def __init__(self, message, bot_id):
+            self.message = message
+            self.data = f"stop_{bot_id}"
+            self.from_user = message.from_user
+            self.id = "text_command"
+    
+    fake_call = FakeCallback(message, bot_id)
+    stop_bot(fake_call, bot_id)
+
+def handle_restart_bot_by_id(message, bot_id):
+    uid = message.from_user.id
+    
+    bot_info = execute_db("SELECT * FROM deployments WHERE id=? AND user_id=?", (bot_id, uid), fetchone=True)
+    if not bot_info:
+        bot.reply_to(message, "❌ Bot not found or you don't own it!")
+        return
+    
+    class FakeCallback:
+        def __init__(self, message, bot_id):
+            self.message = message
+            self.data = f"restart_{bot_id}"
+            self.from_user = message.from_user
+            self.id = "text_command"
+    
+    fake_call = FakeCallback(message, bot_id)
+    restart_bot(fake_call, bot_id)
+
+def handle_logs_by_id(message, bot_id):
+    uid = message.from_user.id
+    
+    bot_info = execute_db("SELECT * FROM deployments WHERE id=? AND user_id=?", (bot_id, uid), fetchone=True)
+    if not bot_info:
+        bot.reply_to(message, "❌ Bot not found or you don't own it!")
+        return
+    
+    class FakeCallback:
+        def __init__(self, message, bot_id):
+            self.message = message
+            self.data = f"logs_{bot_id}"
+            self.from_user = message.from_user
+            self.id = "text_command"
+    
+    fake_call = FakeCallback(message, bot_id)
+    show_bot_logs(fake_call, bot_id)
+
+def handle_status_by_id(message, bot_id):
+    uid = message.from_user.id
+    
+    bot_info = execute_db("SELECT * FROM deployments WHERE id=? AND user_id=?", (bot_id, uid), fetchone=True)
+    if not bot_info:
+        bot.reply_to(message, "❌ Bot not found or you don't own it!")
+        return
+    
+    bot_name = bot_info['bot_name']
+    status = bot_info['status']
+    pid = bot_info['pid']
+    start_time = bot_info['start_time']
+    restart_count = bot_info['restart_count']
+    
+    is_running = False
+    if pid:
+        try:
+            os.kill(pid, 0)
+            is_running = True
+        except:
+            pass
+    
+    uptime = calculate_uptime(start_time) if start_time else "N/A"
+    
+    text = f"""
+📊 **BOT STATUS**
+━━━━━━━━━━━━━━━━━━━━
+🤖 **Name:** {bot_name}
+🆔 **ID:** {bot_id}
+📊 **Status:** {"🟢 Running" if is_running else "🔴 Stopped"}
+⚙️ **PID:** {pid if pid else "N/A"}
+⏱️ **Uptime:** {uptime}
+🔄 **Restarts:** {restart_count}
+━━━━━━━━━━━━━━━━━━━━
+"""
+    
+    bot.reply_to(message, text)
+
+def handle_bot_command(message, bot_id, command):
+    uid = message.from_user.id
+    
+    bot_info = execute_db("SELECT * FROM deployments WHERE id=? AND user_id=?", (bot_id, uid), fetchone=True)
+    if not bot_info:
+        bot.reply_to(message, "❌ Bot not found or you don't own it!")
+        return
+    
+    # Store command for bot to process
+    if bot_id not in bot_commands:
+        bot_commands[bot_id] = []
+    
+    bot_commands[bot_id].append({
+        'user_id': uid,
+        'command': command,
+        'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    })
+    
+    # Keep only last 10 commands
+    if len(bot_commands[bot_id]) > 10:
+        bot_commands[bot_id] = bot_commands[bot_id][-10:]
+    
+    bot.reply_to(message, f"✅ Command sent to bot {bot_id}: `{command}`")
+
+def handle_bot_command_input(message):
+    uid = message.from_user.id
+    session = get_user_session(uid)
+    
+    if session['state'] == 'command_waiting_bot_id':
+        try:
+            bot_id = int(message.text)
+            bot_info = execute_db("SELECT * FROM deployments WHERE id=? AND user_id=?", (bot_id, uid), fetchone=True)
+            if not bot_info:
+                bot.reply_to(message, "❌ Bot not found or you don't own it!")
+                clear_user_session(uid)
+                return
+            
+            set_user_session(uid, {'state': f'command_{bot_id}', 'bot_id': bot_id})
+            bot.reply_to(message, f"💬 Now sending commands to bot {bot_id}. Type commands or 'exit' to stop.")
+        except ValueError:
+            bot.reply_to(message, "❌ Invalid bot ID. Please enter a number.")
+    
+    elif session['state'].startswith('command_'):
+        bot_id = session.get('bot_id')
+        if message.text.lower() == 'exit':
+            clear_user_session(uid)
+            bot.reply_to(message, "✅ Exited command mode.")
+            return
+        
+        handle_bot_command(message, bot_id, message.text)
 
 def handle_admin_panel(message):
     uid = message.from_user.id
     if uid == Config.ADMIN_ID:
         text = """
-👑 **ADMIN CONTROL PANEL v3.3.2**
+👑 **ADMIN CONTROL PANEL v4.0**
 ━━━━━━━━━━━━━━━━━━━━
-*Auto-Recovery System: ACTIVE*
+*Ultimate Management System*
 ━━━━━━━━━━━━━━━━━━━━
 Welcome to the admin dashboard.
 Select an option from the keyboard below:
@@ -874,278 +1402,105 @@ def handle_admin_buttons(message, button_text):
         start_broadcast(message)
     elif button_text == "🔄 Cleanup":
         cleanup_system(message)
+    elif button_text == "📊 Credits Manage":
+        manage_credits_admin(message)
+    elif button_text == "🛒 Market Manage":
+        manage_marketplace_admin(message)
+    elif button_text == "📁 Template Manage":
+        manage_templates_admin(message)
 
-def gen_key_step1_message(message):
+# Admin management functions
+def manage_credits_admin(message):
     uid = message.from_user.id
-    set_user_session(uid, {'state': 'waiting_for_duration'})
-    bot.reply_to(message, """
-🎫 **GENERATE PRIME KEY**
-━━━━━━━━━━━━━━━━━━━━
-Step 1/3: Enter duration in days
-Example: 7, 30, 90, 365
-━━━━━━━━━━━━━━━━━━━━
-Type 'cancel' to abort.
-""")
-
-def show_all_users_admin(message):
-    users = execute_db("SELECT id, username, expiry, file_limit, is_prime, join_date, total_bots_deployed FROM users ORDER BY id DESC", fetchall=True) or []
-    prime_count = sum(1 for u in users if u['is_prime'] == 1)
-    total_count = len(users)
+    set_user_session(uid, {'state': 'admin_credits_menu'})
     
-    text = f"""
-👥 **ALL USERS**
+    text = """
+💰 **CREDITS MANAGEMENT**
 ━━━━━━━━━━━━━━━━━━━━
-📊 **Total Users:** {total_count}
-👑 **Prime Users:** {prime_count}
-🆓 **Free Users:** {total_count - prime_count}
+**Options:**
+1. Add credits to user
+2. Remove credits from user
+3. View user balance
+4. Set user balance
+5. View all balances
 ━━━━━━━━━━━━━━━━━━━━
-"""
-    
-    for user in users[:10]:
-        username = user['username'] if user['username'] else f"User_{user['id']}"
-        status = "👑" if user['is_prime'] else "🆓"
-        text += f"\n{status} **{username}** (ID: {user['id']})"
-        text += f"\n• Bots: {user['total_bots_deployed']} | Expiry: {user['expiry'] or 'N/A'}\n━━━━━━━━━━━━━━━━━━━━\n"
-    
-    if len(users) > 10:
-        text += f"\n... and {len(users) - 10} more users"
-    
-    bot.reply_to(message, text)
-
-def show_all_bots_admin(message):
-    bots = execute_db("""
-        SELECT d.id, d.bot_name, d.status, u.username, d.auto_restart 
-        FROM deployments d 
-        LEFT JOIN users u ON d.user_id = u.id 
-        ORDER BY d.id DESC LIMIT 20
-    """, fetchall=True) or []
-    
-    running_bots = sum(1 for b in bots if b['status'] == "Running")
-    total_bots = len(bots)
-    
-    text = f"""
-🤖 **ALL BOTS**
-━━━━━━━━━━━━━━━━━━━━
-📊 **Total Bots:** {total_bots}
-🟢 **Running:** {running_bots}
-🔴 **Stopped:** {total_bots - running_bots}
-━━━━━━━━━━━━━━━━━━━━
-"""
-    
-    for bot_info in bots[:5]:
-        if bot_info['bot_name']:
-            username = bot_info['username'] if bot_info['username'] else "Unknown"
-            auto_icon = "🔁" if bot_info['auto_restart'] == 1 else "⏸️"
-            status_icon = "🟢" if bot_info['status'] == "Running" else "🔴"
-            text += f"\n{status_icon}{auto_icon} **{bot_info['bot_name']}**"
-            text += f"\n• User: @{username}"
-            text += f"\n• Status: {bot_info['status']}\n━━━━━━━━━━━━━━━━━━━━\n"
-    
-    bot.reply_to(message, text)
-
-def show_admin_stats(message):
-    total_users = execute_db("SELECT COUNT(*) FROM users", fetchone=True)
-    total_users = total_users[0] if total_users else 0
-        
-    prime_users = execute_db("SELECT COUNT(*) FROM users WHERE is_prime=1", fetchone=True)
-    prime_users = prime_users[0] if prime_users else 0
-        
-    total_bots = execute_db("SELECT COUNT(*) FROM deployments", fetchone=True)
-    total_bots = total_bots[0] if total_bots else 0
-        
-    running_bots = execute_db("SELECT COUNT(*) FROM deployments WHERE status='Running'", fetchone=True)
-    running_bots = running_bots[0] if running_bots else 0
-    
-    text = f"""
-📈 **ADMIN STATISTICS v3.3.2**
-━━━━━━━━━━━━━━━━━━━━
-*Auto-Recovery System: ACTIVE*
-━━━━━━━━━━━━━━━━━━━━
-👥 **User Stats:**
-• Total Users: {total_users}
-• Prime Users: {prime_users}
-• Free Users: {total_users - prime_users}
-━━━━━━━━━━━━━━━━━━━━
-🤖 **Bot Stats:**
-• Total Bots: {total_bots}
-• Running Bots: {running_bots}
-• Stopped Bots: {total_bots - running_bots}
-━━━━━━━━━━━━━━━━━━━━
-🌐 **Hosting Info:**
-• Platform: ZEN X HOST v3.3.2
-• Port: {Config.PORT}
-• Nodes: {len(Config.HOSTING_NODES)} x 300 capacity
-• Bot: @{Config.BOT_USERNAME}
-• Auto-Recovery: {'Enabled' if Config.AUTO_RESTART_BOTS else 'Disabled'}
-━━━━━━━━━━━━━━━━━━━━
+Type the option number or 'cancel':
 """
     bot.reply_to(message, text)
 
-def view_database_admin(message):
-    deployments = execute_db("""
-        SELECT d.id, d.bot_name, d.filename, d.status, u.username, d.last_active
-        FROM deployments d 
-        LEFT JOIN users u ON d.user_id = u.id 
-        ORDER BY d.id DESC LIMIT 10
-    """, fetchall=True) or []
-    
-    total_deployments = execute_db("SELECT COUNT(*) FROM deployments", fetchone=True)
-    total_deployments = total_deployments[0] if total_deployments else 0
-        
-    text = f"""
-🗄️ **DATABASE VIEWER**
-━━━━━━━━━━━━━━━━━━━━
-📊 **Total Bots:** {total_deployments}
-━━━━━━━━━━━━━━━━━━━━
-"""
-    
-    if deployments:
-        for dep in deployments:
-            text += f"\n• **{dep['bot_name']}** (ID: {dep['id']})\n"
-            text += f"  👤 User: @{dep['username'] if dep['username'] else 'Unknown'}\n"
-            text += f"  📁 File: `{dep['filename']}`\n"
-            text += f"  📊 Status: {dep['status']}\n"
-    else:
-        text += "\nNo bots found.\n"
-    
-    bot.reply_to(message, text)
-
-def backup_database_admin(message):
-    try:
-        backup_dir = Path(Config.BACKUP_DIR)
-        backup_dir.mkdir(exist_ok=True)
-        
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        backup_filename = f"zenx_backup_{timestamp}.db"
-        backup_path = backup_dir / backup_filename
-        
-        import shutil
-        with db_lock:
-            shutil.copy2(Config.DB_NAME, backup_path)
-        
-        text = f"""
-✅ **DATABASE BACKUP CREATED**
-━━━━━━━━━━━━━━━━━━━━
-📁 **File:** {backup_filename}
-📅 **Date:** {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
-📊 **Size:** {backup_path.stat().st_size / 1024:.1f} KB
-━━━━━━━━━━━━━━━━━━━━
-"""
-        bot.reply_to(message, text)
-        
-    except Exception as e:
-        bot.reply_to(message, f"❌ Backup failed: {str(e)}")
-
-def toggle_maintenance_admin(message):
-    global Config
-    Config.MAINTENANCE = not Config.MAINTENANCE
-    status = "ENABLED 🔴" if Config.MAINTENANCE else "DISABLED 🟢"
-    text = f"""
-⚙️ **MAINTENANCE MODE**
-━━━━━━━━━━━━━━━━━━━━
-Status: {status}
-━━━━━━━━━━━━━━━━━━━━
-Maintenance mode has been {'enabled' if Config.MAINTENANCE else 'disabled'}.
-Only admin can access the system when enabled.
-━━━━━━━━━━━━━━━━━━━━
-"""
-    bot.reply_to(message, text)
-
-def show_nodes_status(message):
-    nodes = execute_db("SELECT * FROM nodes", fetchall=True) or []
-    total_capacity = sum(node['capacity'] for node in nodes)
-    used_capacity = sum(node['current_load'] for node in nodes)
-    
-    text = f"""
-🌐 **NODES STATUS v3.3.2**
-━━━━━━━━━━━━━━━━━━━━
-**Total Capacity:** {total_capacity} bots
-**Used Capacity:** {used_capacity} bots
-**Available:** {total_capacity - used_capacity} bots
-━━━━━━━━━━━━━━━━━━━━
-"""
-    
-    for node in nodes:
-        load_percent = (node['current_load'] / node['capacity']) * 100 if node['capacity'] > 0 else 0
-        load_bar = create_progress_bar(load_percent)
-        status_icon = "🟢" if node['status'] == 'active' else "🔴"
-        
-        text += f"\n{status_icon} **{node['name']}** ({node['region']})"
-        text += f"\n• Status: {node['status']}"
-        text += f"\n• Load: {load_bar} {load_percent:.1f}%"
-        text += f"\n• Capacity: {node['current_load']}/{node['capacity']}"
-        text += "\n━━━━━━━━━━━━━━━━━━━━\n"
-    
-    bot.reply_to(message, text)
-
-def show_server_logs(message):
-    logs = execute_db("SELECT * FROM server_logs ORDER BY id DESC LIMIT 10", fetchall=True) or []
-    
-    text = f"""
-🔧 **SERVER LOGS (Last {len(logs)} entries)**
-━━━━━━━━━━━━━━━━━━━━
-"""
-    
-    if logs:
-        for log in logs:
-            user_info = f" (User: {log['user_id']})" if log['user_id'] else ""
-            text += f"\n**{log['timestamp']}** - {log['event']}{user_info}\n"
-            text += f"`{log['details'][:100]}{'...' if len(log['details']) > 100 else ''}`\n"
-            text += "━━━━━━━━━━━━━━━━━━━━\n"
-    else:
-        text += "\nNo logs found.\n"
-    
-    bot.reply_to(message, text)
-
-def show_system_info(message):
-    text = f"""
-🖥️ **SYSTEM INFORMATION v3.3.2**
-━━━━━━━━━━━━━━━━━━━━
-📊 **System Stats:**
-• Platform: {platform.system()}
-• Python: {platform.python_version()}
-• Port: {Config.PORT}
-━━━━━━━━━━━━━━━━━━━━
-⚙️ **Configuration:**
-• Max Bots/User: {Config.MAX_BOTS_PER_USER}
-• Max Concurrent: {Config.MAX_CONCURRENT_DEPLOYMENTS}
-• Auto-Recovery: {'Enabled ✅' if Config.AUTO_RESTART_BOTS else 'Disabled ❌'}
-• Admin: @{Config.ADMIN_USERNAME}
-━━━━━━━━━━━━━━━━━━━━
-"""
-    bot.reply_to(message, text)
-
-def start_broadcast(message):
+def manage_marketplace_admin(message):
     uid = message.from_user.id
-    set_user_session(uid, {'state': 'waiting_for_broadcast'})
-    bot.reply_to(message, """
-🔔 **BROADCAST MESSAGE**
+    
+    # Get marketplace stats
+    total_listings = execute_db("SELECT COUNT(*) FROM deployments WHERE for_sale=1", fetchone=True)
+    total_listings = total_listings[0] if total_listings else 0
+    
+    total_sales = execute_db("SELECT COUNT(*) FROM marketplace_sales", fetchone=True)
+    total_sales = total_sales[0] if total_sales else 0
+    
+    total_credits = execute_db("SELECT SUM(price_credits) FROM marketplace_sales", fetchone=True)
+    total_credits = total_credits[0] if total_credits and total_credits[0] else 0
+    
+    text = f"""
+🛒 **MARKETPLACE MANAGEMENT**
 ━━━━━━━━━━━━━━━━━━━━
-Enter the message to broadcast to all users:
+📊 **Statistics:**
+• Active Listings: {total_listings}
+• Total Sales: {total_sales}
+• Total Credits: {total_credits}
 ━━━━━━━━━━━━━━━━━━━━
-Type 'cancel' to abort.
-""")
-
-def cleanup_system(message):
-    try:
-        # Clean old notifications (older than 30 days)
-        month_ago = (datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d %H:%M:%S')
-        execute_db("DELETE FROM notifications WHERE created_at < ?", (month_ago,), commit=True)
-        
-        text = """
-🔄 **SYSTEM CLEANUP COMPLETED**
+**Options:**
+1. View all listings
+2. Remove listing
+3. View sales report
+4. Manage featured bots
 ━━━━━━━━━━━━━━━━━━━━
-✅ **Cleanup Results:**
-• Notifications: cleaned
-• Server Logs: cleaned
-• Bot Logs: cleaned
-━━━━━━━━━━━━━━━━━━━━
-System cleanup completed successfully!
 """
-        bot.reply_to(message, text)
-        
-    except Exception as e:
-        bot.reply_to(message, f"❌ Cleanup failed: {str(e)}")
+    
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("📋 All Listings", callback_data="admin_view_listings"),
+        types.InlineKeyboardButton("💰 Sales Report", callback_data="admin_sales_report"),
+        types.InlineKeyboardButton("⭐ Featured Bots", callback_data="admin_featured_bots"),
+        types.InlineKeyboardButton("📊 Statistics", callback_data="admin_market_stats")
+    )
+    
+    bot.reply_to(message, text, reply_markup=markup)
+
+def manage_templates_admin(message):
+    uid = message.from_user.id
+    
+    templates = execute_db("SELECT COUNT(*) FROM bot_templates", fetchone=True)
+    template_count = templates[0] if templates else 0
+    
+    downloads = execute_db("SELECT SUM(downloads) FROM bot_templates", fetchone=True)
+    total_downloads = downloads[0] if downloads and downloads[0] else 0
+    
+    text = f"""
+📁 **TEMPLATE MANAGEMENT**
+━━━━━━━━━━━━━━━━━━━━
+📊 **Statistics:**
+• Total Templates: {template_count}
+• Total Downloads: {total_downloads}
+━━━━━━━━━━━━━━━━━━━━
+**Options:**
+1. Add new template
+2. Edit template
+3. Delete template
+4. Manage categories
+5. Set featured templates
+━━━━━━━━━━━━━━━━━━━━
+"""
+    
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("➕ Add Template", callback_data="admin_add_template"),
+        types.InlineKeyboardButton("✏️ Edit Template", callback_data="admin_edit_template"),
+        types.InlineKeyboardButton("🗑️ Delete Template", callback_data="admin_delete_template"),
+        types.InlineKeyboardButton("⭐ Featured", callback_data="admin_featured_templates")
+    )
+    
+    bot.reply_to(message, text, reply_markup=markup)
 
 # File Upload Handler
 @bot.message_handler(content_types=['document'])
@@ -1171,7 +1526,6 @@ def handle_document(message):
         downloaded = bot.download_file(file_info.file_path)
         original_name = message.document.file_name
         
-        # Handle regular Python file
         safe_name = secure_filename(original_name)
         
         counter = 1
@@ -1184,7 +1538,6 @@ def handle_document(message):
         file_path = project_path / safe_name
         file_path.write_bytes(downloaded)
         
-        # Extract bot token and username
         bot_token = extract_bot_token_from_file(safe_name)
         bot_username = extract_bot_username_from_file(safe_name)
         
@@ -1221,6 +1574,7 @@ def callback_manager(call):
     message_id = call.message.message_id
     
     try:
+        # Handle main menu callbacks
         if call.data == "activate_prime":
             handle_activate_prime_callback(call)
         elif call.data == "upload":
@@ -1241,7 +1595,18 @@ def callback_manager(call):
             clear_notifications(call)
         elif call.data == "refresh_notifications":
             handle_notifications(call.message)
+        elif call.data == "use_template":
+            handle_templates(call.message)
+        elif call.data == "browse_bots":
+            browse_marketplace_bots(call)
+        elif call.data == "sell_bot_menu":
+            sell_bot_menu(call)
+        elif call.data == "my_sales":
+            show_my_sales(call)
+        elif call.data == "buy_credits":
+            handle_buy_credits(call.message)
         
+        # Bot management callbacks
         elif call.data.startswith("bot_"):
             bot_id = call.data.split("_")[1]
             show_bot_details(call, bot_id)
@@ -1292,6 +1657,27 @@ def callback_manager(call):
             bot_id = call.data.split("_")[1]
             visit_bot_user_action(call, bot_id)
         
+        elif call.data.startswith("sell_"):
+            bot_id = call.data.split("_")[1]
+            start_sell_bot(call, bot_id)
+        
+        elif call.data.startswith("buy_bot_"):
+            bot_id = call.data.split("_")[2]
+            confirm_buy_bot(call, bot_id)
+        
+        elif call.data.startswith("confirm_buy_"):
+            bot_id = call.data.split("_")[2]
+            purchase_bot(call, bot_id)
+        
+        elif call.data.startswith("view_template_"):
+            template_id = call.data.split("_")[2]
+            view_template_details(call, template_id)
+        
+        elif call.data.startswith("use_template_"):
+            template_id = call.data.split("_")[2]
+            use_template(call, template_id)
+        
+        # Admin callbacks
         elif call.data == "admin_panel":
             if uid == Config.ADMIN_ID:
                 handle_admin_panel(call.message)
@@ -1300,6 +1686,8 @@ def callback_manager(call):
         logger.error(f"Callback error: {e}")
         bot.answer_callback_query(call.id, "⚠️ Error occurred!")
 
+# Text input handler for bot names and other inputs
+@bot.message_handler(func=lambda message: get_user_session(message.from_user.id).get('state') == 'waiting_for_bot_name')
 def process_bot_name_input(message):
     uid = message.from_user.id
     chat_id = message.chat.id
@@ -1359,6 +1747,7 @@ def show_bot_details(call, bot_id):
     bot_info = execute_db("SELECT * FROM deployments WHERE id=?", (bot_id,), fetchone=True)
     
     if not bot_info:
+        bot.answer_callback_query(call.id, "❌ Bot not found!")
         return
     
     bot_name = bot_info['bot_name']
@@ -1372,8 +1761,10 @@ def show_bot_details(call, bot_id):
     created_at = bot_info['created_at']
     bot_username = bot_info['bot_username']
     is_banned = bot_info['is_banned']
+    for_sale = bot_info['for_sale']
+    price_credits = bot_info['price_credits']
+    category = bot_info['category']
     
-    # Check if process is running
     is_running = False
     if pid:
         try:
@@ -1381,6 +1772,8 @@ def show_bot_details(call, bot_id):
             is_running = True
         except:
             pass
+    
+    sale_info = f"💰 **For Sale:** {price_credits} credits\n" if for_sale == 1 else ""
     
     text = f"""
 🤖 **BOT DETAILS**
@@ -1391,8 +1784,9 @@ def show_bot_details(call, bot_id):
 **File:** `{filename}`
 **Status:** {"🟢 Running" if is_running else "🔴 Stopped"}
 **Username:** {bot_username or 'Not set'}
+**Category:** {category or 'Not set'}
 **Banned:** {'🚫 Yes' if is_banned == 1 else '✅ No'}
-**Created:** {created_at}
+{sale_info}**Created:** {created_at}
 ━━━━━━━━━━━━━━━━━━━━
 📊 **Statistics:**
 • PID: `{pid if pid else "N/A"}`
@@ -1463,7 +1857,6 @@ def start_deployment(call, file_id):
         file_path = project_path / filename
         start_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         
-        # Start process
         logs_dir = Path(Config.LOGS_DIR)
         logs_dir.mkdir(exist_ok=True)
         
@@ -1479,7 +1872,6 @@ def start_deployment(call, file_id):
         # Wait for process to start
         time.sleep(2)
         
-        # Check if process is running
         if proc.poll() is not None:
             error_msg = "Bot failed to start. Check the bot code."
             with open(f'{Config.LOGS_DIR}/bot_{bot_id}.log', 'a') as log_file:
@@ -1551,7 +1943,6 @@ def start_bot_monitoring(bot_id, pid, user_id):
                         # Wait and try to restart
                         time.sleep(5)
                         
-                        # Find and restart the bot
                         bot_data = execute_db("SELECT filename FROM deployments WHERE id=?", (bot_id,), fetchone=True)
                         
                         if bot_data:
@@ -1584,7 +1975,6 @@ def start_bot_monitoring(bot_id, pid, user_id):
         except Exception as e:
             logger.error(f"Monitoring error for bot {bot_id}: {e}")
     
-    # Start monitoring thread
     if bot_id not in bot_monitors:
         monitor_thread = threading.Thread(target=monitor, daemon=True)
         monitor_thread.start()
@@ -1608,7 +1998,6 @@ def stop_bot(call, bot_id):
     show_bot_details(call, bot_id)
 
 def restart_bot(call, bot_id):
-    # First stop
     bot_info = execute_db("SELECT pid, filename, bot_name FROM deployments WHERE id=?", (bot_id,), fetchone=True)
     
     if bot_info and bot_info['pid']:
@@ -1623,7 +2012,6 @@ def restart_bot(call, bot_id):
     
     bot.answer_callback_query(call.id, "🔄 Restarting bot...")
     
-    # Wait and restart
     time.sleep(2)
     start_deployment(call, bot_id)
 
@@ -1666,7 +2054,7 @@ def export_bot(call, bot_id):
                 'filename': filename,
                 'user_id': user_id,
                 'export_date': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
-                'version': 'ZEN X HOST BOT v3.3.2'
+                'version': 'ZEN X HOST BOT v4.0'
             }
             
             metadata_str = json.dumps(metadata, indent=4)
@@ -1747,54 +2135,21 @@ def confirm_delete_action(call, bot_id):
     if bot_info:
         filename, pid, bot_name = bot_info
         
-        # Stop bot if running
         if pid:
             try:
                 os.kill(pid, signal.SIGTERM)
             except:
                 pass
         
-        # Delete file
         file_path = project_path / filename
         if file_path.exists():
             file_path.unlink()
         
-        # Delete from database
         execute_db("DELETE FROM deployments WHERE id=?", (bot_id,), commit=True)
-        
-        # Delete bot logs
         execute_db("DELETE FROM bot_logs WHERE bot_id=?", (bot_id,), commit=True)
     
     bot.answer_callback_query(call.id, "✅ Bot deleted successfully!")
     handle_my_bots(call.message)
-
-def handle_activate_prime_callback(call):
-    uid = call.from_user.id
-    prime_status = check_prime_expiry(uid)
-    
-    if not prime_status['expired']:
-        text = f"""
-🔄 **RENEW PRIME (Early)**
-━━━━━━━━━━━━━━━━━━━━
-Your Prime subscription is still active.
-Expires in: {prime_status['days_left']} days
-
-You can renew early with a new key:
-Format: `ZENX-XXXXXXXXXX`
-━━━━━━━━━━━━━━━━━━━━
-"""
-    else:
-        text = """
-🔑 **ACTIVATE PRIME PASS**
-━━━━━━━━━━━━━━━━━━━━
-Enter your activation key below.
-Format: `ZENX-XXXXXXXXXX`
-━━━━━━━━━━━━━━━━━━━━
-"""
-    
-    set_user_session(uid, {'state': 'waiting_for_key'})
-    bot.edit_message_text(text, call.message.chat.id, call.message.message_id)
-    bot.send_message(call.message.chat.id, "Please enter your activation key:")
 
 def confirm_ban_bot(call, bot_id):
     bot_info = execute_db("SELECT bot_name FROM deployments WHERE id=?", (bot_id,), fetchone=True)
@@ -1829,7 +2184,6 @@ def ban_bot_action(call, bot_id):
     if not bot_info:
         return
     
-    # Stop bot if running
     if bot_info['pid']:
         try:
             os.kill(bot_info['pid'], signal.SIGTERM)
@@ -1872,158 +2226,425 @@ def clear_notifications(call):
     bot.answer_callback_query(call.id, "✅ Notifications cleared!")
     handle_notifications(call.message)
 
+# Marketplace functions
+def browse_marketplace_bots(call):
+    uid = call.from_user.id
+    bots = get_bots_for_sale(20)
+    
+    if not bots:
+        text = """
+🛒 **MARKETPLACE**
+━━━━━━━━━━━━━━━━━━━━
+No bots available for sale.
+━━━━━━━━━━━━━━━━━━━━
+"""
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id)
+        return
+    
+    text = """
+🛒 **MARKETPLACE BOTS**
+━━━━━━━━━━━━━━━━━━━━
+*Available for purchase:*
+━━━━━━━━━━━━━━━━━━━━
+"""
+    
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    
+    for bot_item in bots[:10]:
+        text += f"\n🤖 **{bot_item['bot_name']}**\n"
+        text += f"💰 Price: {bot_item['price_credits']} credits\n"
+        text += f"👤 Seller: @{bot_item['seller_username']}\n"
+        text += f"📁 Category: {bot_item['category'] or 'General'}\n"
+        text += f"👁️ Views: {bot_item['views']} | 🛒 Purchases: {bot_item['purchases']}\n"
+        text += "━━━━━━━━━━━━━━━━━━━━\n"
+        
+        markup.add(types.InlineKeyboardButton(
+            f"🛒 {bot_item['bot_name']} - {bot_item['price_credits']} credits",
+            callback_data=f"buy_bot_{bot_item['id']}"
+        ))
+    
+    markup.add(
+        types.InlineKeyboardButton("🔙 Back", callback_data="marketplace"),
+        types.InlineKeyboardButton("🔄 Refresh", callback_data="browse_bots")
+    )
+    
+    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
+
+def sell_bot_menu(call):
+    uid = call.from_user.id
+    bots = get_user_bots(uid)
+    
+    if not bots:
+        text = """
+💰 **SELL BOT**
+━━━━━━━━━━━━━━━━━━━━
+You don't have any bots to sell.
+━━━━━━━━━━━━━━━━━━━━
+"""
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id)
+        return
+    
+    text = """
+💰 **SELECT BOT TO SELL**
+━━━━━━━━━━━━━━━━━━━━
+Choose a bot from your collection:
+━━━━━━━━━━━━━━━━━━━━
+"""
+    
+    markup = types.InlineKeyboardMarkup(row_width=1)
+    
+    for bot_item in bots:
+        if bot_item['for_sale'] == 0:
+            markup.add(types.InlineKeyboardButton(
+                f"🤖 {bot_item['bot_name']}",
+                callback_data=f"sell_{bot_item['id']}"
+            ))
+    
+    markup.add(types.InlineKeyboardButton("🔙 Back", callback_data="marketplace"))
+    
+    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
+
+def start_sell_bot(call, bot_id):
+    uid = call.from_user.id
+    
+    bot_info = execute_db("SELECT * FROM deployments WHERE id=? AND user_id=?", (bot_id, uid), fetchone=True)
+    if not bot_info:
+        bot.answer_callback_query(call.id, "❌ Bot not found!")
+        return
+    
+    set_user_session(uid, {
+        'state': 'selling_bot',
+        'bot_id': bot_id
+    })
+    
+    text = f"""
+💰 **SELL BOT: {bot_info['bot_name']}**
+━━━━━━━━━━━━━━━━━━━━
+Enter the price in credits:
+━━━━━━━━━━━━━━━━━━━━
+**Minimum:** 10 credits
+**Maximum:** 10000 credits
+━━━━━━━━━━━━━━━━━━━━
+Type the price or 'cancel' to abort:
+"""
+    
+    bot.edit_message_text(text, call.message.chat.id, call.message.message_id)
+
+@bot.message_handler(func=lambda message: get_user_session(message.from_user.id).get('state') == 'selling_bot')
+def process_sell_price(message):
+    uid = message.from_user.id
+    session = get_user_session(uid)
+    
+    if message.text.lower() == 'cancel':
+        clear_user_session(uid)
+        bot.reply_to(message, "❌ Sale cancelled.")
+        return
+    
+    try:
+        price = int(message.text)
+        if price < 10 or price > 10000:
+            bot.reply_to(message, "❌ Price must be between 10 and 10000 credits!")
+            return
+        
+        bot_id = session['bot_id']
+        execute_db("UPDATE deployments SET for_sale=1, price_credits=? WHERE id=?", (price, bot_id), commit=True)
+        
+        clear_user_session(uid)
+        
+        bot.reply_to(message, f"""
+✅ **BOT LISTED FOR SALE**
+━━━━━━━━━━━━━━━━━━━━
+Price: {price} credits
+━━━━━━━━━━━━━━━━━━━━
+Your bot is now available in the marketplace!
+""")
+        
+    except ValueError:
+        bot.reply_to(message, "❌ Please enter a valid number!")
+
+def confirm_buy_bot(call, bot_id):
+    uid = call.from_user.id
+    
+    bot_info = execute_db("SELECT d.*, u.username as seller_username FROM deployments d JOIN users u ON d.user_id = u.id WHERE d.id=?", (bot_id,), fetchone=True)
+    if not bot_info:
+        bot.answer_callback_query(call.id, "❌ Bot not found!")
+        return
+    
+    if bot_info['user_id'] == uid:
+        bot.answer_callback_query(call.id, "❌ You cannot buy your own bot!")
+        return
+    
+    user = get_user(uid)
+    if user['credits'] < bot_info['price_credits']:
+        bot.answer_callback_query(call.id, "❌ Insufficient credits!")
+        return
+    
+    text = f"""
+🛒 **CONFIRM PURCHASE**
+━━━━━━━━━━━━━━━━━━━━
+🤖 **Bot:** {bot_info['bot_name']}
+💰 **Price:** {bot_info['price_credits']} credits
+👤 **Seller:** @{bot_info['seller_username']}
+📁 **File:** `{bot_info['filename']}`
+━━━━━━━━━━━━━━━━━━━━
+**Your Credits:** {user['credits']} credits
+**After Purchase:** {user['credits'] - bot_info['price_credits']} credits
+━━━━━━━━━━━━━━━━━━━━
+Are you sure you want to buy this bot?
+"""
+    
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("✅ Confirm Purchase", callback_data=f"confirm_buy_{bot_id}"),
+        types.InlineKeyboardButton("❌ Cancel", callback_data="browse_bots")
+    )
+    
+    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
+
+def purchase_bot(call, bot_id):
+    uid = call.from_user.id
+    
+    bot_info = execute_db("SELECT * FROM deployments WHERE id=?", (bot_id,), fetchone=True)
+    if not bot_info:
+        bot.answer_callback_query(call.id, "❌ Bot not found!")
+        return
+    
+    user = get_user(uid)
+    if user['credits'] < bot_info['price_credits']:
+        bot.answer_callback_query(call.id, "❌ Insufficient credits!")
+        return
+    
+    # Start transaction
+    try:
+        # Deduct credits from buyer
+        new_buyer_credits = user['credits'] - bot_info['price_credits']
+        execute_db("UPDATE users SET credits=? WHERE id=?", (new_buyer_credits, uid), commit=True)
+        
+        # Add credits to seller
+        seller = get_user(bot_info['user_id'])
+        new_seller_credits = (seller['credits'] or 0) + bot_info['price_credits']
+        execute_db("UPDATE users SET credits=? WHERE id=?", (new_seller_credits, bot_info['user_id']), commit=True)
+        
+        # Copy bot file for new owner
+        original_file = project_path / bot_info['filename']
+        new_filename = f"bot_{bot_id}_copy_{int(time.time())}.py"
+        new_file = project_path / new_filename
+        
+        if original_file.exists():
+            shutil.copy2(original_file, new_file)
+        
+        # Create new deployment for buyer
+        created_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        execute_db("""
+            INSERT INTO deployments 
+            (user_id, bot_name, filename, pid, start_time, status, last_active, 
+             auto_restart, created_at, updated_at, bot_username, token, category) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            uid, f"{bot_info['bot_name']} (Purchased)", new_filename, 0, None, "Uploaded", created_at,
+            1, created_at, created_at, bot_info['bot_username'], bot_info['token'], bot_info['category']
+        ), commit=True)
+        
+        # Record sale
+        execute_db("""
+            INSERT INTO marketplace_sales 
+            (bot_id, seller_id, buyer_id, price_credits, sold_at) 
+            VALUES (?, ?, ?, ?, ?)
+        """, (bot_id, bot_info['user_id'], uid, bot_info['price_credits'], created_at), commit=True)
+        
+        # Remove from marketplace
+        execute_db("UPDATE deployments SET for_sale=0 WHERE id=?", (bot_id,), commit=True)
+        
+        # Notify seller
+        seller_message = f"""
+💰 **BOT SOLD!**
+━━━━━━━━━━━━━━━━━━━━
+Your bot **{bot_info['bot_name']}** has been sold!
+━━━━━━━━━━━━━━━━━━━━
+**Price:** {bot_info['price_credits']} credits
+**New Balance:** {new_seller_credits} credits
+━━━━━━━━━━━━━━━━━━━━
+"""
+        bot.send_message(bot_info['user_id'], seller_message)
+        
+        # Success message for buyer
+        text = f"""
+✅ **PURCHASE COMPLETED**
+━━━━━━━━━━━━━━━━━━━━
+🤖 **Bot:** {bot_info['bot_name']}
+💰 **Price:** {bot_info['price_credits']} credits
+📁 **File:** `{new_filename}`
+━━━━━━━━━━━━━━━━━━━━
+**Your Credits:** {new_buyer_credits} credits
+━━━━━━━━━━━━━━━━━━━━
+The bot has been added to your collection!
+"""
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id)
+        
+    except Exception as e:
+        logger.error(f"Purchase error: {e}")
+        bot.answer_callback_query(call.id, f"❌ Error: {str(e)[:50]}")
+
+def show_my_sales(call):
+    uid = call.from_user.id
+    
+    sales = execute_db("""
+        SELECT m.*, d.bot_name, u.username as buyer_username
+        FROM marketplace_sales m
+        JOIN deployments d ON m.bot_id = d.id
+        LEFT JOIN users u ON m.buyer_id = u.id
+        WHERE m.seller_id=?
+        ORDER BY m.sold_at DESC
+        LIMIT 20
+    """, (uid,), fetchall=True) or []
+    
+    if not sales:
+        text = """
+💰 **MY SALES**
+━━━━━━━━━━━━━━━━━━━━
+No sales yet.
+━━━━━━━━━━━━━━━━━━━━
+"""
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id)
+        return
+    
+    total_credits = sum(sale['price_credits'] for sale in sales)
+    
+    text = f"""
+💰 **MY SALES**
+━━━━━━━━━━━━━━━━━━━━
+**Total Sales:** {len(sales)}
+**Total Credits:** {total_credits}
+━━━━━━━━━━━━━━━━━━━━
+"""
+    
+    for sale in sales[:10]:
+        text += f"\n🤖 **{sale['bot_name']}**\n"
+        text += f"💰 {sale['price_credits']} credits\n"
+        text += f"👤 Buyer: @{sale['buyer_username'] or 'Unknown'}\n"
+        text += f"📅 {sale['sold_at']}\n"
+        text += "━━━━━━━━━━━━━━━━━━━━\n"
+    
+    markup = types.InlineKeyboardMarkup()
+    markup.add(types.InlineKeyboardButton("🔙 Back", callback_data="marketplace"))
+    
+    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
+
+# Template functions
+def view_template_details(call, template_id):
+    template = execute_db("SELECT * FROM bot_templates WHERE id=?", (template_id,), fetchone=True)
+    
+    if not template:
+        bot.answer_callback_query(call.id, "❌ Template not found!")
+        return
+    
+    text = f"""
+📁 **TEMPLATE DETAILS**
+━━━━━━━━━━━━━━━━━━━━
+**Name:** {template['name']}
+**Category:** {template['category']}
+**Price:** {template['price_credits']} credits
+**Downloads:** {template['downloads']}
+**Rating:** {template['rating']}/5.0
+━━━━━━━━━━━━━━━━━━━━
+**Description:**
+{template['description']}
+━━━━━━━━━━━━━━━━━━━━
+"""
+    
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    if template['price_credits'] > 0:
+        markup.add(types.InlineKeyboardButton(f"💰 Buy ({template['price_credits']} credits)", callback_data=f"buy_template_{template_id}"))
+    else:
+        markup.add(types.InlineKeyboardButton("🆓 Use Template", callback_data=f"use_template_{template_id}"))
+    
+    markup.add(types.InlineKeyboardButton("🔙 Back", callback_data="templates"))
+    
+    bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
+
+def use_template(call, template_id):
+    uid = call.from_user.id
+    template = execute_db("SELECT * FROM bot_templates WHERE id=?", (template_id,), fetchone=True)
+    
+    if not template:
+        bot.answer_callback_query(call.id, "❌ Template not found!")
+        return
+    
+    if template['price_credits'] > 0:
+        user = get_user(uid)
+        if user['credits'] < template['price_credits']:
+            bot.answer_callback_query(call.id, "❌ Insufficient credits!")
+            return
+        
+        # Deduct credits
+        new_credits = user['credits'] - template['price_credits']
+        execute_db("UPDATE users SET credits=? WHERE id=?", (new_credits, uid), commit=True)
+    
+    # Create bot from template
+    bot_name = f"{template['name']} (Template)"
+    filename = f"template_{template_id}_{int(time.time())}.py"
+    file_path = project_path / filename
+    
+    try:
+        # Write template code to file
+        with open(file_path, 'w', encoding='utf-8') as f:
+            f.write(template['code'])
+        
+        # Update template downloads
+        execute_db("UPDATE bot_templates SET downloads=downloads+1 WHERE id=?", (template_id,), commit=True)
+        
+        # Create deployment record
+        created_at = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        execute_db("""
+            INSERT INTO deployments 
+            (user_id, bot_name, filename, pid, start_time, status, last_active, 
+             auto_restart, created_at, updated_at, bot_username, token, category, template_id) 
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            uid, bot_name, filename, 0, None, "Uploaded", created_at,
+            1, created_at, created_at, None, None, template['category'], template_id
+        ), commit=True)
+        
+        text = f"""
+✅ **TEMPLATE CREATED**
+━━━━━━━━━━━━━━━━━━━━
+🤖 **Bot:** {bot_name}
+📁 **File:** `{filename}`
+📊 **Status:** Ready to deploy
+━━━━━━━━━━━━━━━━━━━━
+The bot has been created from template!
+You can now deploy it from "My Bots".
+"""
+        
+        markup = types.InlineKeyboardMarkup()
+        markup.add(
+            types.InlineKeyboardButton("🤖 My Bots", callback_data="my_bots"),
+            types.InlineKeyboardButton("🚀 Deploy Now", callback_data="deploy_new")
+        )
+        
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, reply_markup=markup)
+        
+    except Exception as e:
+        logger.error(f"Template error: {e}")
+        bot.answer_callback_query(call.id, f"❌ Error: {str(e)[:50]}")
+
 # ==================== FLASK WEB SERVER ====================
 
 @app.route('/')
 def index():
-    return """
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <title>ZEN X Bot Hosting v3.3.2</title>
-        <meta name="viewport" content="width=device-width, initial-scale=1">
-        <style>
-            body {
-                font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-                background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-                color: white;
-                margin: 0;
-                padding: 20px;
-                min-height: 100vh;
-            }
-            .container {
-                max-width: 1200px;
-                margin: 0 auto;
-                background: rgba(255, 255, 255, 0.1);
-                backdrop-filter: blur(10px);
-                border-radius: 20px;
-                padding: 30px;
-                box-shadow: 0 8px 32px 0 rgba(31, 38, 135, 0.37);
-            }
-            .header {
-                text-align: center;
-                margin-bottom: 40px;
-            }
-            h1 {
-                font-size: 2.5em;
-                margin-bottom: 10px;
-            }
-            .subtitle {
-                font-size: 1.2em;
-                opacity: 0.9;
-                margin-bottom: 30px;
-            }
-            .stats-grid {
-                display: grid;
-                grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
-                gap: 20px;
-                margin-bottom: 40px;
-            }
-            .stat-card {
-                background: rgba(255, 255, 255, 0.15);
-                border-radius: 15px;
-                padding: 20px;
-                text-align: center;
-                transition: transform 0.3s;
-            }
-            .stat-card:hover {
-                transform: translateY(-5px);
-                background: rgba(255, 255, 255, 0.2);
-            }
-            .stat-value {
-                font-size: 2em;
-                font-weight: bold;
-                margin: 10px 0;
-            }
-            .stat-label {
-                font-size: 0.9em;
-                opacity: 0.8;
-            }
-            .api-links {
-                display: flex;
-                flex-wrap: wrap;
-                gap: 10px;
-                justify-content: center;
-                margin-top: 30px;
-            }
-            .api-link {
-                background: rgba(255, 255, 255, 0.2);
-                padding: 10px 20px;
-                border-radius: 25px;
-                text-decoration: none;
-                color: white;
-                transition: background 0.3s;
-            }
-            .api-link:hover {
-                background: rgba(255, 255, 255, 0.3);
-            }
-            .status-online {
-                color: #4ade80;
-                font-weight: bold;
-            }
-        </style>
-    </head>
-    <body>
-        <div class="container">
-            <div class="header">
-                <h1>🤖 ZEN X Bot Hosting v3.3.2</h1>
-                <div class="subtitle">Auto-Recovery System • 300-Capacity Nodes • Professional Hosting</div>
-                <div class="status-online">● ONLINE</div>
-            </div>
-            
-            <div class="stats-grid">
-                <div class="stat-card">
-                    <div class="stat-label">Total Users</div>
-                    <div class="stat-value" id="totalUsers">0</div>
-                </div>
-                <div class="stat-card">
-                    <div class="stat-label">Active Bots</div>
-                    <div class="stat-value" id="activeBots">0</div>
-                </div>
-                <div class="stat-card">
-                    <div class="stat-label">Total Nodes</div>
-                    <div class="stat-value" id="totalNodes">3</div>
-                </div>
-                <div class="stat-card">
-                    <div class="stat-label">Server Uptime</div>
-                    <div class="stat-value" id="uptime">100%</div>
-                </div>
-            </div>
-            
-            <div class="api-links">
-                <a href="/status" class="api-link">System Status</a>
-                <a href="/api/deployments" class="api-link">Deployments API</a>
-                <a href="/api/nodes" class="api-link">Nodes API</a>
-                <a href="/api/stats" class="api-link">Statistics API</a>
-                <a href="/api/bots" class="api-link">All Bots API</a>
-                <a href="/api/users" class="api-link">Users API</a>
-            </div>
-        </div>
-        
-        <script>
-            async function loadStats() {
-                try {
-                    const response = await fetch('/api/stats');
-                    const data = await response.json();
-                    
-                    document.getElementById('totalUsers').textContent = data.total_users || 0;
-                    document.getElementById('activeBots').textContent = data.running_bots || 0;
-                    document.getElementById('totalNodes').textContent = data.total_nodes || 3;
-                    document.getElementById('uptime').textContent = data.uptime_percent || '100%';
-                } catch (error) {
-                    console.error('Error loading stats:', error);
-                }
-            }
-            
-            // Load stats on page load
-            loadStats();
-            
-            // Refresh stats every 30 seconds
-            setInterval(loadStats, 30000);
-        </script>
-    </body>
-    </html>
-    """
+    return jsonify({
+        "status": "online",
+        "service": "ZEN X Bot Hosting v4.0",
+        "version": "4.0",
+        "endpoints": {
+            "/status": "System status",
+            "/api/stats": "System statistics",
+            "/api/bots": "All bots",
+            "/api/users": "All users",
+            "/api/nodes": "Hosting nodes",
+            "/health": "Health check"
+        }
+    })
 
 @app.route('/status')
 def status():
@@ -2040,13 +2661,12 @@ def status():
         
         return jsonify({
             'status': 'online',
-            'version': '3.3.2',
+            'version': '4.0',
             'auto_recovery': True,
             'total_bots': total_bots,
             'running_bots': running_bots,
             'total_users': total_users,
-            'total_nodes': 3,
-            'uptime_percent': '99.9%',
+            'total_nodes': len(Config.HOSTING_NODES),
             'timestamp': datetime.now().isoformat()
         })
     except Exception as e:
@@ -2059,7 +2679,7 @@ def get_deployments():
     try:
         deployments = execute_db("""
             SELECT d.id, d.bot_name, d.status, d.start_time, u.username, 
-                   d.restart_count, d.bot_username, d.created_at
+                   d.restart_count, d.bot_username, d.created_at, d.category
             FROM deployments d
             LEFT JOIN users u ON d.user_id = u.id
             ORDER BY d.status DESC, d.id DESC
@@ -2076,7 +2696,8 @@ def get_deployments():
                 'bot_username': dep['bot_username'],
                 'restart_count': dep['restart_count'],
                 'start_time': dep['start_time'],
-                'created_at': dep['created_at']
+                'created_at': dep['created_at'],
+                'category': dep['category']
             })
         
         return jsonify({'deployments': result, 'count': len(result)})
@@ -2123,19 +2744,18 @@ def api_stats():
         prime_users = execute_db("SELECT COUNT(*) FROM users WHERE is_prime=1", fetchone=True)
         prime_users = prime_users[0] if prime_users else 0
         
-        banned_bots = execute_db("SELECT COUNT(*) FROM deployments WHERE is_banned=1", fetchone=True)
-        banned_bots = banned_bots[0] if banned_bots else 0
+        marketplace_sales = execute_db("SELECT COUNT(*) FROM marketplace_sales", fetchone=True)
+        marketplace_sales = marketplace_sales[0] if marketplace_sales else 0
         
         return jsonify({
             'total_bots': total_bots,
             'running_bots': running_bots,
             'stopped_bots': total_bots - running_bots,
-            'banned_bots': banned_bots,
             'total_users': total_users,
             'prime_users': prime_users,
             'free_users': total_users - prime_users,
-            'total_nodes': 3,
-            'uptime_percent': '99.9%',
+            'marketplace_sales': marketplace_sales,
+            'total_nodes': len(Config.HOSTING_NODES),
             'timestamp': datetime.now().isoformat()
         })
     except Exception as e:
@@ -2169,7 +2789,8 @@ def get_all_bots():
                 'bot_username': bot['bot_username'],
                 'is_banned': bool(bot['is_banned']),
                 'created_at': bot['created_at'],
-                'last_active': bot['last_active']
+                'last_active': bot['last_active'],
+                'category': bot['category']
             })
         
         return jsonify({
@@ -2186,7 +2807,7 @@ def get_all_users():
     try:
         users = execute_db("""
             SELECT id, username, expiry, file_limit, is_prime, 
-                   join_date, total_bots_deployed, total_deployments
+                   join_date, total_bots_deployed, total_deployments, credits
             FROM users 
             ORDER BY id DESC
             LIMIT 50
@@ -2202,7 +2823,8 @@ def get_all_users():
                 'is_prime': bool(user['is_prime']),
                 'join_date': user['join_date'],
                 'total_bots': user['total_bots_deployed'],
-                'total_deployments': user['total_deployments']
+                'total_deployments': user['total_deployments'],
+                'credits': user['credits'] or 0
             })
         
         return jsonify({'users': result, 'count': len(result)})
@@ -2237,7 +2859,10 @@ def get_bot_details_api(bot_id):
             'last_active': bot['last_active'],
             'start_time': bot['start_time'],
             'restart_count': bot['restart_count'],
-            'auto_restart': bool(bot['auto_restart'])
+            'auto_restart': bool(bot['auto_restart']),
+            'category': bot['category'],
+            'for_sale': bool(bot['for_sale']),
+            'price_credits': bot['price_credits']
         }
         
         return jsonify(result)
@@ -2249,7 +2874,6 @@ def get_bot_details_api(bot_id):
 def health_check():
     """Health check endpoint for monitoring"""
     try:
-        # Basic health check
         execute_db("SELECT 1", fetchone=True)
         
         return jsonify({
@@ -2286,7 +2910,7 @@ def start_bot():
 
 def main():
     """Main function to start both servers"""
-    logger.info("🤖 ZEN X Bot Hosting v3.3.2 Starting...")
+    logger.info("🤖 ZEN X Bot Hosting v4.0 Starting...")
     logger.info(f"Admin ID: {Config.ADMIN_ID}")
     
     # Create necessary directories
